@@ -99,6 +99,15 @@ main{max-width:1000px;margin:0 auto;padding:0 16px 110px}
 #mapStatus{font-size:.8rem;color:#647168}
 .map-canvas{height:clamp(350px,51vh,560px);position:relative;overflow:hidden;touch-action:none;cursor:grab;isolation:isolate;border:1px solid #b9c6b6;border-radius:13px;background:#e4e9d9 repeating-linear-gradient(90deg,transparent 0 63px,#b9c8b777 63px 64px),repeating-linear-gradient(0deg,transparent 0 63px,#b9c8b777 63px 64px)}
 .map-canvas:active{cursor:grabbing}
+/* Quiet fallback while the low-detail vector map loads or if WebGL is unavailable. */
+#tileLayer{filter:grayscale(1) contrast(.73) brightness(1.19);opacity:.85}
+#vectorLayer{position:absolute;inset:0;pointer-events:none;opacity:0;overflow:hidden;background:#f2f1ef}
+#vectorLayer.ready{opacity:1}
+#vectorLayer .maplibregl-canvas{position:absolute;left:0;top:0;outline:0}
+#vectorLayer .maplibregl-canvas-container{pointer-events:none}
+#mapAttribution a{text-decoration:none}
+#mapAttribution a:hover{text-decoration:underline}
+
 #tileLayer,#markerLayer{position:absolute;inset:0;pointer-events:none}
 #tileLayer img{width:256px;height:256px;position:absolute;top:0;left:0;user-select:none;pointer-events:none;max-width:none}
 .map-pin{position:absolute;transform:translate(-50%,-50%);width:32px;height:32px;border:2px solid white;color:white;border-radius:50%;box-shadow:0 2px 6px #172f2f66;display:grid;place-items:center;font-size:13px;font-weight:800;pointer-events:auto;cursor:pointer;line-height:1;padding:0}
@@ -192,9 +201,9 @@ body.map-fullscreen{overflow:hidden;overscroll-behavior:none}
 <div class="map-toolbar"><button id="nearMe" type="button">◎ My location</button><button id="fitMap" type="button">All pins</button><button id="fullMap" type="button" aria-pressed="false">⛶ Full screen</button><span id="mapStatus" role="status"></span></div>
 <div class="full-map-filter" hidden><label for="fullFilter">Show</label><select id="fullFilter"><option value="all">All places</option><option value="meal">Food</option><option value="treat">Treats</option><option value="mocktail">Mocktails</option><option value="explore">Explore</option><option value="shop">Kitchen shops</option><option value="saved">Saved</option></select><span id="fullCount"></span></div>
 <div id="mapCanvas" class="map-canvas" aria-label="Interactive map of Salt Lake City">
-<div id="tileLayer" aria-hidden="true"></div><div id="markerLayer"></div>
+<div id="tileLayer" aria-hidden="true"></div><div id="vectorLayer" aria-hidden="true"></div><div id="markerLayer"></div>
 <div class="map-controls"><button id="locateOnMap" aria-label="Center on my location">◎</button><button id="zoomIn" aria-label="Zoom in">+</button><button id="zoomOut" aria-label="Zoom out">−</button></div>
-<a class="map-attribution" href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap contributors</a>
+<div class="map-attribution" id="mapAttribution"><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap contributors</a></div>
 </div>
 <div class="map-legend"><span><i class="meal"></i> Food</span><span><i class="treat"></i> Treats</span><span><i class="mocktail"></i> Mocktails</span><span><i class="explore"></i> Explore</span><span><i class="shop"></i> Kitchen shops</span></div>
 <div id="mapDetail" hidden></div>
@@ -290,6 +299,42 @@ $("share").addEventListener("click",async()=>{
 const mapCanvas=$("mapCanvas"),tileLayer=$("tileLayer"),markerLayer=$("markerLayer");
 const mapState={lat:40.734,lng:-111.903,z:12};let mapInitialized=false,me=null,mapPick=null,mapRAF=0,fullScreen=false,locationWatch=null,locationToken=0,locationAttempted=false,locationDenied=false,centerNext=false,mapFitMode=true;
 const tileNodes=new Map(),pinNodes=new Map();let userDot=null;
+let vectorMap=null,vectorReady=false,vectorStarted=false,vectorSize="",vectorCamera="";
+function syncVector(){
+ if(!vectorMap)return;
+ const w=mapCanvas.clientWidth,h=mapCanvas.clientHeight;if(!w||!h)return;
+ const size=w+"x"+h;
+ if(vectorSize!==size){vectorSize=size;vectorMap.resize()}
+ // The custom pin renderer has a 256px world at zoom zero, MapLibre has 512px.
+ const camera=mapState.lat+","+mapState.lng+","+mapState.z;
+ if(vectorCamera!==camera||!vectorReady){vectorCamera=camera;vectorMap.jumpTo({center:[mapState.lng,mapState.lat],zoom:mapState.z-1,bearing:0,pitch:0})}
+}
+async function startVector(){
+ if(vectorStarted)return;vectorStarted=true;
+ try{
+  const lib=await import("https://unpkg.com/maplibre-gl@6.11.2/dist/maplibre-gl.mjs");
+  if(view!=="map"){vectorStarted=false;return}
+  vectorMap=new lib.Map({container:$("vectorLayer"),style:"https://tiles.openfreemap.org/styles/positron",center:[mapState.lng,mapState.lat],zoom:mapState.z-1,minZoom:0,maxZoom:22,interactive:false,attributionControl:false,renderWorldCopies:false,fadeDuration:0});
+  vectorMap.once("style.load",()=>{
+    const layers=vectorMap.getStyle().layers||[];
+    for(const layer of layers){
+     const source=layer["source-layer"]||"",id=layer.id.toLowerCase();
+     // No individual businesses, house numbers, buildings, footpaths, rail details or minor street labels.
+     const hide=["poi","building","housenumber","aeroway","aerodrome_label"].includes(source)
+       ||/\bpoi\b|housenumber|building|railway|railroad|path_|_path|road_minor|highway_minor|highway_service|road_service|road_path|minor_road|landuse_(?!park)/.test(id)
+       ||source==="transportation_name"&& !/motorway|trunk|primary|major|highway_shield/.test(id)
+       ||source==="water_name"&&/waterway/.test(id);
+     if(hide)try{vectorMap.setLayoutProperty(layer.id,"visibility","none")}catch{}
+    }
+  });
+  vectorMap.once("idle",()=>{
+    if(!vectorMap)return;vectorReady=true;syncVector();$("vectorLayer").classList.add("ready");
+    tileLayer.hidden=true;for(const img of tileNodes.values())img.remove();tileNodes.clear();
+    $("mapAttribution").innerHTML='<a href="https://openfreemap.org/" target="_blank" rel="noopener">OpenFreeMap</a> · <a href="https://openmaptiles.org/" target="_blank" rel="noopener">© OpenMapTiles</a> · <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap contributors</a>';
+    requestPaint();
+  });
+ }catch(err){if(vectorMap){try{vectorMap.remove()}catch{}}vectorMap=null;}
+}
 const symbols={meal:"F",treat:"T",mocktail:"M",explore:"E",shop:"K"};
 function visiblePlaces(){return places.filter(p=>active==="all"||active==="saved"&&selected.has(p.id)||p.cat===active)}
 function project(lat,lng,z){const n=256*2**z;let r=Math.max(-85,Math.min(85,lat))*Math.PI/180;return {x:(lng+180)/360*n,y:(1-Math.asinh(Math.tan(r))/Math.PI)/2*n}}
@@ -298,14 +343,17 @@ function centerAt(x,y,z){Object.assign(mapState,unproject(x,y,z),{z})}
 function distance(p,q){const rad=Math.PI/180,dl=(q.lat-p.lat)*rad,dg=(q.lng-p.lng)*rad;return 3958.76*2*Math.asin(Math.min(1,Math.sqrt(Math.sin(dl/2)**2+Math.cos(p.lat*rad)*Math.cos(q.lat*rad)*Math.sin(dg/2)**2)))}
 function paintMap(){
  if(view!=="map"||!mapCanvas.clientWidth)return;
+ startVector();syncVector();
  const w=mapCanvas.clientWidth,h=mapCanvas.clientHeight,z=mapState.z,c=project(mapState.lat,mapState.lng,z),left=c.x-w/2,top=c.y-h/2,n=2**z,keys=new Set();
+ if(!vectorReady){
  for(let x=Math.floor(left/256);x<=Math.floor((left+w-1)/256);x++)for(let y=Math.floor(top/256);y<=Math.floor((top+h-1)/256);y++){
   if(y<0||y>=n||x<0||x>=n)continue;
   const k=z+"/"+x+"/"+y;keys.add(k);let img=tileNodes.get(k);
-  if(!img){img=document.createElement("img");img.alt="";img.decoding="async";img.draggable=false;img.addEventListener("error",()=>{img.style.visibility="hidden";$("mapStatus").textContent="Basemap needs an internet connection.";});img.src="https://tile.openstreetmap.org/"+k+".png";tileNodes.set(k,img);tileLayer.append(img)}
+  if(!img){img=document.createElement("img");img.alt="";img.decoding="async";img.draggable=false;img.addEventListener("error",()=>{img.style.visibility="hidden";if(!vectorReady&&!me)$("mapStatus").textContent="Basemap needs an internet connection.";});img.src="https://tile.openstreetmap.org/"+k+".png";tileNodes.set(k,img);tileLayer.append(img)}
   img.style.transform="translate("+Math.round(x*256-left)+"px,"+Math.round(y*256-top)+"px)";
  }
  for(const [k,img] of tileNodes)if(!keys.has(k)){img.remove();tileNodes.delete(k)}
+ }
  const list=visiblePlaces(),visible=new Set(list.map(p=>p.id));
  for(const p of list){
   let b=pinNodes.get(p.id);if(!b){b=document.createElement("button");b.type="button";b.className="map-pin "+p.cat;b.textContent=symbols[p.cat];b.setAttribute("aria-label",p.name);b.title=p.name;b.addEventListener("click",()=>selectMapPlace(p.id,false));markerLayer.append(b);pinNodes.set(p.id,b)}
